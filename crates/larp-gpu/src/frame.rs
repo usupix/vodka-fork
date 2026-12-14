@@ -121,6 +121,15 @@ impl FrameClock {
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
 
+    /// Repeated display commits of the same interval do not change the rate.
+    /// Keep the current phase instead of postponing the next tick.
+    fn set_title_interval(&mut self, interval: Duration) {
+        if self.timer.as_ref().is_some_and(|clock| clock.interval == interval) {
+            return;
+        }
+        self.restart(interval);
+    }
+
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
@@ -152,7 +161,7 @@ pub(crate) extern "system" fn set_interval(
     let interval = {
         let mut clock = clock();
         let interval = clock.effective_interval_us(length, current());
-        clock.restart(interval);
+        clock.set_title_interval(interval);
         interval
     };
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
@@ -368,6 +377,26 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn repeated_title_interval_preserves_clock_phase() {
+        let interval = Duration::from_micros(33_333);
+        let mut clock = FrameClock::default();
+        clock.set_title_interval(interval);
+        let start = Instant::now() - Duration::from_secs(2);
+        let first = 123;
+        clock.timer = Some(Clock { start, interval, first });
+        for _ in 0..10 {
+            clock.set_title_interval(interval);
+            let timer = clock.timer.as_ref().unwrap();
+            assert_eq!(timer.start, start);
+            assert_eq!(timer.first, first);
+        }
+        clock.set_title_interval(SIXTIETH);
+        let timer = clock.timer.as_ref().unwrap();
+        assert_eq!(timer.interval, SIXTIETH);
+        assert!(timer.start > start);
     }
 
     #[test]
