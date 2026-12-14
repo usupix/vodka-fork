@@ -154,7 +154,7 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) {
-    $TargetDir = Join-Path $repo $(if ($TargetCpu -eq 'x86-64-v3') { 'target' } else { "target-$TargetCpu" })
+    $TargetDir = Join-Path $repo $(if ($TargetCpu -eq 'x86-64-v3') { 'target' } else { "target\$TargetCpu" })
 }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
