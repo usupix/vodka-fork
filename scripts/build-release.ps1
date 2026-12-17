@@ -11,6 +11,9 @@ disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+.PARAMETER TargetCpu
+Rust CPU target for vodka.exe. Defaults to the portable x86-64-v3 target.
+Choose znver3 for a local Ryzen 5000 (Zen 3) test build. Use a separate TargetDir.
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
@@ -27,6 +30,8 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [ValidateSet('x86-64-v3', 'znver3')]
+    [string]$TargetCpu = 'x86-64-v3',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$WithLinux,
@@ -38,6 +43,9 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+if ($TargetCpu -ne 'x86-64-v3' -and ($WithLinux -or $SkipBuild)) {
+    throw 'A CPU-specific build must compile the runtime now and cannot package a Linux release.'
 }
 
 # PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
@@ -145,7 +153,9 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
 }
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
-if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
+if (-not $TargetDir) {
+    $TargetDir = Join-Path $repo $(if ($TargetCpu -eq 'x86-64-v3') { 'target' } else { "target\$TargetCpu" })
+}
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
 $targetTriple = 'x86_64-pc-windows-msvc'
@@ -240,7 +250,7 @@ if ($SkipBuild) {
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
+        RUSTFLAGS = "-C target-cpu=$TargetCpu"
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'

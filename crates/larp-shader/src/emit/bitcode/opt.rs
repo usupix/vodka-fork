@@ -2467,6 +2467,17 @@ impl Module {
                         {
                             return Some(self.bool(op == Bin::Or));
                         }
+                        // Cross-operator absorption: a & (a | b) = a, a | (a & b) = a.
+                        // Applies to integer masks only; it does not change FP or memory ordering.
+                        let opposite = if op == Bin::And { Bin::Or } else { Bin::And };
+                        for (outer, inner) in [(a, b), (b, a)] {
+                            if let Some(&Op::Bin(inner_op, x, y)) = self.op_of(inner)
+                                && inner_op == opposite
+                                && (outer == x || outer == y)
+                            {
+                                return Some(outer);
+                            }
+                        }
                         // Idempotent absorption: `a & (a & b) -> a & b`, `a | (a | b) -> a | b`.
                         if let Some(&Op::Bin(op2, x, y)) = self.op_of(a)
                             && op2 == op
@@ -2482,6 +2493,15 @@ impl Module {
                         }
                     }
                     (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    (Bin::Xor, _, _) => {
+                        // Cancel a repeated integer mask without reassociating floating point.
+                        for (outer, inner) in [(a, b), (b, a)] {
+                            if let Some(&Op::Bin(Bin::Xor, x, y)) = self.op_of(inner) {
+                                if outer == x { return Some(y); }
+                                if outer == y { return Some(x); }
+                            }
+                        }
+                    }
                     (Bin::Add, None, None) => {
                         if let (Some(x1), Some(x2)) =
                             (self.match_mbcnt_clamped_32(a), self.match_mbcnt_excess_32(b))
@@ -10582,6 +10602,27 @@ mod pr3145_tests {
         let minus4 = m.i32(-4i32 as u32);
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
+        m.write();
+    }
+
+    #[test]
+    fn integer_mask_absorption_and_xor_cancellation_preserve_operands() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![zero, zero]);
+        let y = m.call(b, reads, vec![one, one]);
+        let joined = m.bin(b, Bin::Or, x, y);
+        let meet = m.bin(b, Bin::And, y, x);
+        let masked_x = m.bin(b, Bin::And, x, joined);
+        let masked_y = m.bin(b, Bin::Or, meet, y);
+        let mixed = m.bin(b, Bin::Xor, x, y);
+        let cancelled = m.bin(b, Bin::Xor, mixed, x);
+        m.call(b, writes, vec![masked_x, masked_y]);
+        m.call(b, writes, vec![cancelled, x]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD);
+        assert_eq!(stores(&m, b), [vec![x, y], vec![y, x]]);
         m.write();
     }
 

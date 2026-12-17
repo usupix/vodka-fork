@@ -17,7 +17,7 @@
 //! are ignored anyway).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey};
@@ -27,8 +27,12 @@ use larp_shader::{HwStage, RootType};
 
 static CACHE: ShaderCache = ShaderCache::new();
 
+// Only cache misses take a stripe. Hits remain lock-free with respect to translation.
+const MISS_STRIPES: usize = 256;
+
 struct ShaderCache {
     disk: OnceLock<Cache>,
+    miss_stripes: [Mutex<()>; MISS_STRIPES],
     hits: AtomicU64,
     misses: AtomicU64,
     store_failures: AtomicU64,
@@ -40,6 +44,7 @@ impl ShaderCache {
     const fn new() -> Self {
         Self {
             disk: OnceLock::new(),
+            miss_stripes: [const { Mutex::new(()) }; MISS_STRIPES],
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             store_failures: AtomicU64::new(0),
@@ -558,6 +563,16 @@ impl ShaderCache {
         if let Some(shader) = read_shader(&path, &key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            return Ok(shader);
+        }
+        // Coordinate concurrent cold misses before translating. A worker that
+        // waited for the same key can reuse the complete entry published by the
+        // first worker. Distinct stripes may compile in parallel. On a failed
+        // translation or write, the next caller retries normally.
+        let stripe = usize::from(key.as_bytes()[0]);
+        let _miss = self.miss_stripes[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shader) = read_shader(&path, &key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(shader);
         }
         // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
@@ -1091,21 +1106,25 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_misses_return_whole_shaders_and_leave_one_readable_entry() {
+    fn concurrent_misses_share_one_translation_and_leave_one_readable_entry() {
         let fixture = Fixture::new("writers");
-        // Both callers must have missed before either can publish.
-        let translated = std::sync::Barrier::new(2);
+        let start = std::sync::Barrier::new(8);
+        let translated = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for _ in 0..2 {
+            for _ in 0..8 {
                 scope.spawn(|| {
+                    start.wait();
                     let result = fixture.load(|| {
-                        translated.wait();
+                        translated.fetch_add(1, Ordering::Relaxed);
                         Ok(shader())
                     });
                     assert_eq!(result.unwrap(), shader());
                 });
             }
         });
+        assert_eq!(translated.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.cache.misses.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.cache.hits.load(Ordering::Relaxed), 7);
         assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
         let shard = fixture.path.parent().unwrap();
         assert_eq!(std::fs::read_dir(shard).unwrap().count(), 1);
